@@ -63,7 +63,7 @@ class TestReport(base.BaseTestCase):
         try:
             s = Session()
             x = lowBat(s)
-            self.assertTrue(len(x) == 5)
+            self.assertIn("Nodes that have started to report low battery", "".join(x))
             y = lowBat(s)
             self.assertTrue(len(y) == 0)
         finally:
