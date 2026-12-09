@@ -1,4 +1,6 @@
 from datetime import UTC, datetime, timedelta
+from html import unescape
+from urllib.parse import parse_qs, urlsplit
 
 from sqlalchemy import create_engine
 
@@ -14,6 +16,8 @@ from cogent.base.model import (
     init_data,
     init_model,
 )
+from cogent.config import GRAPH_HOST
+from cogent.report.lowbat import lowBat
 
 
 def test_lowbat(monkeypatch, tmp_path):
@@ -52,3 +56,59 @@ def test_lowbat(monkeypatch, tmp_path):
     assert b"Room 1" in resp.data
     assert b"2.7" not in resp.data
     assert b"101" not in resp.data
+
+
+def test_low_battery_email_transitions_and_forecast():
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    end = datetime(2026, 12, 9, 12, tzinfo=UTC)
+
+    with Session(engine) as session:
+        house = House(id=42, address="Loc 42")
+        room = Room(id=1, name="main & bathroom")
+        location = Location(id=1, houseId=42, roomId=1)
+        node = Node(id=234, locationId=1)
+        session.add_all([house, room, location, node])
+        session.commit()
+
+        # A steady 10 mV/day decline, with three low readings on the final day.
+        samples = [
+            (end - timedelta(days=day, hours=1), 2.54 + 0.01 * day) for day in range(7)
+        ]
+        samples += [(end - timedelta(hours=hour), 2.54) for hour in (2, 3)]
+        samples += [(end + timedelta(hours=1), 2.49)]
+        session.add_all(
+            Reading(nodeId=234, typeId=6, locationId=1, time=time, value=voltage)
+            for time, voltage in samples
+        )
+        session.commit()
+
+        email = "".join(lowBat(session, end_t=end))
+        assert "started to report low battery" in email
+        assert "main &amp; bathroom" in email
+        assert "2.54 V (09 Dec 11:00 UTC)" in email
+        assert "2.56 V (7/7 days)" in email
+        assert "About 4 days" in email
+        link = unescape(email.split('href="', 1)[1].split('"', 1)[0])
+        assert link.startswith(f"{GRAPH_HOST}/nodeGraph?")
+        query = parse_qs(urlsplit(link).query)
+        assert query == {
+            "node": ["234"],
+            "typ": ["6"],
+            "period": ["week"],
+            "at": [(end - timedelta(days=3.5)).isoformat()],
+        }
+        assert lowBat(session, end_t=end) == []
+
+        mail_after_silence = "".join(lowBat(session, end_t=end + timedelta(days=2)))
+        assert "no longer reporting low battery" in mail_after_silence
+        assert "2.49 V (09 Dec 13:00 UTC) (stale)" in mail_after_silence
+        assert "No recent reading" in mail_after_silence
+
+        later = end + timedelta(days=3)
+        session.add(Reading(nodeId=234, typeId=6, locationId=1, time=later, value=2.49))
+        session.commit()
+        mail_below_floor = "".join(
+            lowBat(session, end_t=later + timedelta(hours=1), count_thresh=1)
+        )
+        assert "At or below 2.5 V" in mail_below_floor
